@@ -159,20 +159,21 @@ class Store:
                 """
             )
 
-    def ingest(self, connections: list[dict[str, Any]], mode: str) -> int:
-        """Atomically add deltas from a full Mihomo snapshot. Returns flow count."""
+    def ingest(self, connections: list[dict[str, Any]], mode: str) -> tuple[int, dict[str, Any]]:
+        """Atomically add deltas and derive a per-second rate from snapshots."""
         observed: set[str] = set()
         stamp = now_iso()
         day = today()
         hour = datetime.now().astimezone().hour
         deltas: dict[tuple[str, str], list[int]] = {}
+        rates = empty_live_rates()
         states: list[tuple[str, str, str, int, int, str]] = []
 
         with self.lock, self.conn:
             previous = {
                 row["connection_id"]: row
                 for row in self.conn.execute(
-                    "SELECT connection_id, upload, download FROM active_connections"
+                    "SELECT connection_id, upload, download, seen_at FROM active_connections"
                 )
             }
             for connection in connections:
@@ -190,6 +191,7 @@ class Store:
                 old = previous.get(cid)
                 if old is None:
                     delta_up, delta_down = upload, download
+                    elapsed = 0.0
                 else:
                     # A core restart or an ID collision resets counters. In that
                     # case current counters are the new baseline contribution.
@@ -199,10 +201,27 @@ class Store:
                         delta_up = upload
                     if delta_down < 0:
                         delta_down = download
+                    try:
+                        elapsed = (datetime.fromisoformat(stamp) - datetime.fromisoformat(old["seen_at"])).total_seconds()
+                    except (TypeError, ValueError):
+                        elapsed = 0.0
                 if delta_up or delta_down:
                     bucket = deltas.setdefault((source_ip, category), [0, 0])
                     bucket[0] += delta_up
                     bucket[1] += delta_down
+                # GET /connections exposes cumulative byte counters rather than
+                # an instantaneous speed field. Derive the current rate from
+                # consecutive full snapshots; ignore stale post-restart state.
+                if 0.1 <= elapsed <= 15:
+                    rate_up = int(delta_up / elapsed)
+                    rate_down = int(delta_down / elapsed)
+                    rates["categories"][category]["upload"] += rate_up
+                    rates["categories"][category]["download"] += rate_down
+                    rates["total"]["upload"] += rate_up
+                    rates["total"]["download"] += rate_down
+                    device_rate = rates["devices"].setdefault(source_ip, {"upload": 0, "download": 0})
+                    device_rate["upload"] += rate_up
+                    device_rate["download"] += rate_down
                 states.append((cid, source_ip, category, upload, download, stamp))
 
             for (source_ip, category), (upload, download) in deltas.items():
@@ -248,7 +267,7 @@ class Store:
                 )
             else:
                 self.conn.execute("DELETE FROM active_connections")
-        return len(observed)
+        return len(observed), rates
 
     def summary(self, days: int) -> dict[str, Any]:
         days = max(1, min(days, 3650))
@@ -390,6 +409,12 @@ def classify(connection: dict[str, Any], mode: str) -> str:
     return "UNKNOWN"
 
 
+def empty_live_rates() -> dict[str, Any]:
+    """Return the compact runtime-only rate shape used by the status API."""
+    categories = {name: {"upload": 0, "download": 0} for name in CATEGORIES}
+    return {"total": {"upload": 0, "download": 0}, "categories": categories, "devices": {}}
+
+
 class Collector:
     def __init__(self, store: Store) -> None:
         self.store = store
@@ -397,6 +422,7 @@ class Collector:
         self.status: dict[str, Any] = {
             "state": "starting", "controller": "", "mode": "unknown", "last_poll": "",
             "last_success": "", "active_connections": 0, "error": "",
+            "rates": empty_live_rates(),
         }
         self.config_lock = threading.Lock()
         self.config = self.load_config()
@@ -567,11 +593,12 @@ class Collector:
                     mode = str(self.api_json(controller, "/configs").get("mode") or "rule")
                 except (HTTPError, URLError, TimeoutError, ValueError, RuntimeError):
                     mode = "rule"
-                count = self.store.ingest(list(snapshot.get("connections") or []), mode)
+                connections = list(snapshot.get("connections") or [])
+                count, rates = self.store.ingest(connections, mode)
                 self.store.prune(int(self.config["retention_days"]))
                 self.set_status(
                     state="connected", controller=controller, mode=mode, last_poll=now_iso(),
-                    last_success=now_iso(), active_connections=count, error="",
+                    last_success=now_iso(), active_connections=count, rates=rates, error="",
                 )
             except Exception as exc:  # Keep the dashboard usable while Clash restarts.
                 self.active_controller = ""
