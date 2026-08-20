@@ -1,0 +1,10 @@
+# Runtime data and local Python bytecode
+data/
+__pycache__/
+*.py[cod]
+
+# Local editor and OS files
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
