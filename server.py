@@ -19,7 +19,7 @@ import ctypes
 from ctypes import wintypes
 from datetime import datetime
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-from ipaddress import ip_address
+from ipaddress import ip_address, ip_network
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -62,7 +62,7 @@ def lan_urls() -> list[str]:
     try:
         for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             candidate = item[4][0]
-            if ip_address(candidate).is_private and not candidate.startswith("127."):
+            if is_lan_address(candidate) and not candidate.startswith("127."):
                 addresses.add(candidate)
     except OSError:
         pass
@@ -72,11 +72,21 @@ def lan_urls() -> list[str]:
         probe.connect(("192.168.1.1", 80))
         candidate = probe.getsockname()[0]
         probe.close()
-        if ip_address(candidate).is_private and not candidate.startswith("127."):
+        if is_lan_address(candidate) and not candidate.startswith("127."):
             addresses.add(candidate)
     except OSError:
         pass
     return [f"http://{address}:{PORT}" for address in sorted(addresses)]
+
+
+def is_lan_address(raw_address: str) -> bool:
+    """Allow real RFC1918 LAN ranges plus local/ULA IPv6, excluding TUN ranges."""
+    address = ip_address(raw_address)
+    if address.is_loopback:
+        return True
+    if address.version == 4:
+        return any(address in ip_network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+    return address.is_private or address.is_link_local
 
 
 def decode_chunked(data: bytes) -> bytes:
@@ -599,8 +609,7 @@ class Handler(SimpleHTTPRequestHandler):
 
     def private_client(self) -> bool:
         try:
-            address = ip_address(self.client_address[0])
-            return address.is_private or address.is_loopback
+            return is_lan_address(self.client_address[0])
         except ValueError:
             return False
 
