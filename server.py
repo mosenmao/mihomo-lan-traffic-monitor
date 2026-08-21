@@ -395,12 +395,13 @@ class Store:
 
 def classify(connection: dict[str, Any], mode: str) -> str:
     chains = [str(item).upper() for item in (connection.get("chains") or [])]
-    tail = chains[-1] if chains else ""
     if any(item.startswith("REJECT") for item in chains):
         return "REJECT"
-    # The final chain element is the selected egress. An intermediate named
-    # DIRECT must not turn a later proxy egress into a direct classification.
-    if tail == "DIRECT":
+    # Mihomo puts the selected outbound first, followed by its proxy-group
+    # path. A direct connection can therefore look like
+    # ["DIRECT", "🎯Direct"] or ["DIRECT", "🎯Direct", "Microsoft"].
+    # Checking the final item would incorrectly label those connections PROXY.
+    if chains and chains[0] == "DIRECT":
         return "DIRECT"
     if mode.lower() == "global":
         return "GLOBAL"
@@ -665,12 +666,16 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json({"error": str(exc)}, 400)
         if parsed.path == "/api/status":
             return self.send_json(COLLECTOR.get_status())
+        if parsed.path == "/api/client":
+            return self.send_json({"ip": self.client_address[0]})
         if parsed.path == "/api/config":
             return self.send_json(COLLECTOR.public_config())
         if parsed.path == "/api/health":
             return self.send_json({"ok": True})
         if parsed.path == "/api/access":
-            return self.send_json({"urls": lan_urls(), "port": PORT})
+            urls = lan_urls()
+            ips = [url[len("http://"):].rsplit(":", 1)[0] for url in urls]
+            return self.send_json({"ips": ips, "urls": urls, "port": PORT})
         if parsed.path in ("/", "/index.html"):
             self.path = "/index.html"
         return super().do_GET()
