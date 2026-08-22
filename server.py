@@ -17,7 +17,7 @@ import threading
 import time
 import ctypes
 from ctypes import wintypes
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address, ip_network
 from pathlib import Path
@@ -54,6 +54,11 @@ def now_iso() -> str:
 
 def today() -> str:
     return datetime.now().astimezone().date().isoformat()
+
+
+def local_day_offset(days_ago: int) -> str:
+    """Return an ISO date relative to the computer's local calendar day."""
+    return (datetime.now().astimezone().date() - timedelta(days=days_ago)).isoformat()
 
 
 def lan_urls() -> list[str]:
@@ -271,16 +276,17 @@ class Store:
 
     def summary(self, days: int) -> dict[str, Any]:
         days = max(1, min(days, 3650))
+        start_day = local_day_offset(days - 1)
         with self.lock:
             rows = self.conn.execute(
                 """
                 SELECT u.day, u.source_ip, u.category, u.upload, u.download,
                        COALESCE(d.label, '') AS label
                 FROM daily_usage u LEFT JOIN devices d USING(source_ip)
-                WHERE u.day >= date('now', ?)
+                WHERE u.day >= ?
                 ORDER BY u.day, (u.upload + u.download) DESC
                 """,
-                (f"-{days - 1} days",),
+                (start_day,),
             ).fetchall()
             active = self.conn.execute("SELECT COUNT(*) AS n FROM active_connections").fetchone()["n"]
 
@@ -332,9 +338,10 @@ class Store:
     def prune(self, days: int) -> None:
         if days <= 0:
             return
+        oldest_day = local_day_offset(days)
         with self.lock, self.conn:
-            self.conn.execute("DELETE FROM daily_usage WHERE day < date('now', ?)", (f"-{days} days",))
-            self.conn.execute("DELETE FROM hourly_usage WHERE day < date('now', ?)", (f"-{days} days",))
+            self.conn.execute("DELETE FROM daily_usage WHERE day < ?", (oldest_day,))
+            self.conn.execute("DELETE FROM hourly_usage WHERE day < ?", (oldest_day,))
 
     def day_detail(self, day: str) -> dict[str, Any]:
         """A selected day's totals plus 24 hourly buckets and device breakdown."""
